@@ -10,8 +10,13 @@ import sys
 import re
 import argparse
 import unicodedata
-import pydicom, pydicom.uid
+import pydicom
+from remap_mr_tags import remap_enhanced_tags_to_classic_locations
+from pydicom.encaps import encapsulate, generate_frames
+from pydicom.uid import EnhancedMRImageStorage, MRImageStorage, generate_uid
+
 from copy import deepcopy
+from collections import Counter
 from pathlib import Path
 
 
@@ -23,35 +28,80 @@ if sys.version_info < MIN_PY_VERSION:
     )
     sys.exit(1)
 
-def convert_dicom_enhanced_to_classic(enhanced_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
-    if is_enhanced_dcm(enhanced_dcm):
-        return _enhanced_to_classic(enhanced_dcm)
+SUPPORTED_COMPRESSED_TYPES = {
+    '1.2.840.10008.1.2.5',  # RLE
+    *(f'1.2.840.10008.1.2.4.{suffix}' for suffix in
+        (50, 51, 57, 70, 80, 81, 90, 91, 201, 202, 203)),
+}
+
+def convert_enhanced_mr_to_classic_mr(enhanced_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
+    if is_enhanced_or_multiframe_mr(enhanced_dcm):
+        classic_list = _enhanced_to_classic(enhanced_dcm)
+        for ds in classic_list:
+            remap_enhanced_tags_to_classic_locations(ds)
+        return classic_list
     return [enhanced_dcm] # wasn't enhanced, give it back
 
+def is_enhanced_or_multiframe_mr(dcm:pydicom.Dataset)->bool:
+    """
+    is_enhanced_or_multiframe_mr():
+    Determines if dcm is an enhanced MR or multi-frame MR DICOM
+    """
+    has_pixeldata = bool(dcm.get("PixelData", b""))
+    if not has_pixeldata:
+        return False # don't bother if there is no pixeldata
+    
+    is_enhanced_mr = dcm.get("SOPClassUID") == EnhancedMRImageStorage
+    is_mr = dcm.get("SOPClassUID") == MRImageStorage
+    if not (is_enhanced_mr or is_mr):
+        print("This tool only supports MR data")
+        return False 
+
+    is_multiframe = int(dcm.get('NumberOfFrames',0)) > 1
+    has_perframseq = dcm.get('PerFrameFunctionalGroupsSequence')
+    has_sharedseq  = dcm.get('SharedFunctionalGroupsSequence')
+    return is_enhanced_mr or is_multiframe or has_perframseq or has_sharedseq
+
+
 def _enhanced_to_classic(enh_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
-    # Pull pixel data into an array of frames.
-    # Check if it is already in VM>1 pixel data array or stored as one long string.
-    #todo: use transfer syntax to determine if data is compressed, replacing pixeldata.VM
+    # Both paths produce frame bytes, without decoding compressed pixels.
     num_frames = int(enh_dcm.get('NumberOfFrames',0))
-    # compute frame sizes
-    pixel_bytes = 2
-    pixeldata_vr = 'OW'
-    if enh_dcm.get('BitsAllocated',0) == 8:
-        pixel_bytes = 1
-        pixeldata_vr = "OB"
-    frame_size = enh_dcm.Rows * enh_dcm.Columns * pixel_bytes 
+    if num_frames <= 0:
+        raise ValueError('NumberOfFrames must be positive whole number')
+    transfer_syntax = enh_dcm.file_meta.TransferSyntaxUID
+    is_compressed = transfer_syntax.is_compressed
+    if is_compressed:
+        # Only independently encoded image frames; video syntaxes may depend
+        # on other frames and cannot be split this way.
 
-    # extract image data.
-    # if it is already multi-frame pixel data (typ for compressed), set the array directly.
-    # if it is a long string, split it up
-    if num_frames == enh_dcm['PixelData'].VM:
-        image_frames = enh_dcm.PixelData
-    elif frame_size > 0:
-        image_frames=[enh_dcm.PixelData[k*frame_size:(k+1)*frame_size] for k in range(num_frames)]
-    else:
-        print('WARNING _enhanced_to_classic(): failed to separate image frames (frame size = 0, pixel data VM = 0)')
-        return []
-
+        if transfer_syntax not in SUPPORTED_COMPRESSED_TYPES:
+            raise ValueError(f'Unsupported compressed transfer syntax: {transfer_syntax}')
+        extended_offsets = None
+        has_offsets = 'ExtendedOffsetTable' in enh_dcm
+        has_lengths = 'ExtendedOffsetTableLengths' in enh_dcm
+        if has_offsets != has_lengths:
+            raise ValueError('Extended Offset Table and its lengths must both be present')
+        if has_offsets:
+            extended_offsets = (enh_dcm.ExtendedOffsetTable,
+                                enh_dcm.ExtendedOffsetTableLengths)
+        image_frames = list(generate_frames(
+            enh_dcm.PixelData, number_of_frames=num_frames,
+            extended_offsets=extended_offsets,
+        ))
+        pixeldata_vr = 'OB'
+    else: # not compressed
+        bits_allocated = int(enh_dcm.get('BitsAllocated', 0))
+        if bits_allocated not in (8, 16) or int(enh_dcm.get('SamplesPerPixel', 1)) != 1:
+            raise ValueError('Native frame splitting supports 8- or 16-bit monochrome pixels')
+        pixeldata_vr = 'OB' if bits_allocated == 8 else 'OW'
+        frame_size = enh_dcm.Rows * enh_dcm.Columns * (bits_allocated // 8)
+        if frame_size <= 0:
+            raise ValueError('Frame size must be positive')
+        expected = frame_size * num_frames
+        # An odd-length native value may have one trailing padding byte.
+        if len(enh_dcm.PixelData) not in (expected, expected + expected % 2):
+            raise ValueError(f'PixelData length ({len(enh_dcm.PixelData)}) != expected byte count ({expected})')
+        image_frames = [enh_dcm.PixelData[k*frame_size:(k+1)*frame_size] for k in range(num_frames)]
 
     # reference enh dicom sequences
     shared_seq = enh_dcm.get('SharedFunctionalGroupsSequence',[])
@@ -62,8 +112,6 @@ def _enhanced_to_classic(enh_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
         raise ValueError(f'WARNING convert_dcm_enhanced_to_classic(): num_frames={num_frames} but {len(image_frames)} image frames extracted from PixelData')
     if len(per_frame_seq) != num_frames:
         raise ValueError(f'NumberOfFrames ({num_frames}) != PerFrameFunctionalGroupsSequence.VM ({len(per_frame_seq)})')
-    if frame_size*num_frames != len(enh_dcm.PixelData):
-        raise ValueError(f'PixelData length ({len(enh_dcm.PixelData)}) != Rows*Columns ({frame_size})')
 
     # Preparing Base dataset.
     # We choose to start with a copy of the enhanced dicom, remove the shared and per-frame functional groups
@@ -72,7 +120,7 @@ def _enhanced_to_classic(enh_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
     # Removing tags from dcm_base
     dcm_base = pydicom.Dataset()
     try:
-        dcm_base=deepcopy(enh_dcm)  # read b/c deepcopy threw errors
+        dcm_base=deepcopy(enh_dcm)  
     except:
         print(f"could not deepcopy enhanced input, attempting to re-read from source file")
         dcm_base=pydicom.dcmread(enh_dcm.filename)  # read b/c deepcopy threw errors
@@ -84,67 +132,111 @@ def _enhanced_to_classic(enh_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
         except Exception:
             pass
 
-    #crop pixel size down to one frame.
-    dcm_base.PixelData = dcm_base.PixelData[:frame_size]
+    # Drop the original payload and offsets before making per-frame copies.
+    for keyword in ('PixelData', 'ExtendedOffsetTable', 'ExtendedOffsetTableLengths',
+                    'EncapsulatedPixelDataValueTotalLength'):
+        if keyword in dcm_base:
+            del dcm_base[keyword]
+    # base dataset defines: check or re-set these at the end of each classic, just in case.
     dcm_base.NumberOfFrames = 1
-    # todo: set pixel size VR (supposedly set by pydicom?  idk)
+    dcm_base.SOPClassUID = MRImageStorage
 
-    # copy all shared sequence elements into base so we only have to do that once
-    if shared_seq != None:
+    # Collect shared sequence elements separately from the base dataset.
+    shared_dataset = pydicom.Dataset()
+    if shared_seq:
         for shared_elem in shared_seq[0]:
-            update_from_sequence(dcm_base, shared_elem)
+            update_from_sequence(shared_dataset, shared_elem)
 
     #Creating classic DICOMs
     classic_datasets=[]
     for k, frame_entry in enumerate(per_frame_seq):
-        dcm_classic = deepcopy(dcm_base)
+        per_frame_dataset = pydicom.Dataset()
         for frame_elem in frame_entry:
-            update_from_sequence(dcm_classic,frame_elem) # MR Echo Sequence
-        dcm_classic.PixelData = image_frames[k]
+            update_from_sequence(per_frame_dataset, frame_elem)
+        dcm_classic = deepcopy(dcm_base)
+        update_from_sequence(dcm_classic, per_frame_dataset, shared_dataset)
+        dcm_classic.PixelData = (
+            encapsulate([image_frames[k]]) if is_compressed
+            else image_frames[k]
+        )
+        dcm_classic['PixelData'].VR = pixeldata_vr
+        dcm_classic['PixelData'].is_undefined_length = is_compressed
         dcm_classic.file_meta.MediaStorageSOPClassUID = dcm_classic.SOPClassUID
         slicelocation_from_imageposition(dcm_classic)
-        acqution_date_and_time(dcm_classic)
+        #acqution_date_and_time(dcm_classic) # picked up in remap
         classic_datasets.append(dcm_classic)
+
+    # CLASSIC FILE CONSISTENCY
+    # Ensure Instance number is unique
+    instance_numbers = [dcm.get('InstanceNumber') for dcm in classic_datasets]
+    if any(number in (None, '') for number in instance_numbers) or len(set(instance_numbers)) != len(instance_numbers):
+        for instance_number, dcm in enumerate(classic_datasets, start=1):
+            dcm.InstanceNumber = instance_number
+    # ensure SOPInstanceUID is unique
+    uid_counts = Counter(dcm.get('SOPInstanceUID') for dcm in classic_datasets)
+    replace_all_uids = len(uid_counts) != len(classic_datasets)
+    used_uids = {uid for uid in uid_counts if uid}
+    for dcm in classic_datasets:
+        uid = dcm.get('SOPInstanceUID')
+        if not uid or replace_all_uids:
+            series_uid = dcm.get('SeriesInstanceUID')
+            uid = f'{series_uid}.{dcm.InstanceNumber}' if series_uid else ''
+            if not uid or len(uid) > 60 or uid in used_uids:
+                uid = generate_uid()
+                while uid in used_uids:
+                    uid = generate_uid()
+            dcm.SOPInstanceUID = uid
+            used_uids.add(uid)
+        dcm.file_meta.MediaStorageSOPInstanceUID = uid
+        if dcm.get('NumberOfFrames') != 1:
+            raise ValueError('Classic MR NumberOfFrames must be 1')
+        if dcm.get('SOPClassUID') != MRImageStorage:
+            raise ValueError('Classic MR SOPClassUID must be MRImageStorage')
+    
     return classic_datasets
 
-def acqution_date_and_time(dcm_classic):
-    acquisition_datetime = getattr(dcm_classic, "AcquisitionDateTime", None)
-    if acquisition_datetime:
-        acquisition_datetime = str(acquisition_datetime)
-        if len(acquisition_datetime) >= 8:
-            dcm_classic.AcquisitionDate = acquisition_datetime[:8]
-            acquisition_time = acquisition_datetime[8:]
-            if acquisition_time:
-                dcm_classic.AcquisitionTime = acquisition_time
+# def acqution_date_and_time(dcm_classic):
+#     acquisition_datetime = getattr(dcm_classic, "AcquisitionDateTime", None)
+#     if acquisition_datetime:
+#         acquisition_datetime = str(acquisition_datetime)
+#         if len(acquisition_datetime) >= 8:
+#             dcm_classic.AcquisitionDate = acquisition_datetime[:8]
+#             acquisition_time = acquisition_datetime[8:]
+#             if acquisition_time:
+#                 dcm_classic.AcquisitionTime = acquisition_time
 
-def update_from_sequence(dcm_out:pydicom.Dataset, data_in):
+def update_from_sequence(dcm_out:pydicom.Dataset, data_in, shared_dataset:pydicom.Dataset|None=None):
     ''' this function is intended to copy contents of a per-frame or shared sequence:
     call it with the elements inside one of these sequences.
     If it is a sub-sequence, it will discard the sequence wrapper.
+
+    Shared elements are copied first, so data_in takes precedence.
     '''
-    # Case 1: top-level input is a DataElement sequence
-    if isinstance(data_in, pydicom.DataElement) and data_in.VR == "SQ":
-        for item in data_in.value:
-            if isinstance(item, pydicom.DataElement):
-                dcm_out.add(deepcopy(item))
-            elif isinstance(item, pydicom.Dataset):
-                for subelem in item:
-                    dcm_out.add(deepcopy(subelem))
-            else:
-                raise TypeError(f"Unexpected SQ item type: {type(item)}")
+    if shared_dataset is not None:
+        update_from_sequence(dcm_out, shared_dataset)
 
-    # Case 2: top-level input is already a Dataset
+    # Normalize elements into a local Dataset; unwrap one sequence level.
+    if isinstance(data_in, pydicom.DataElement):
+        source = pydicom.Dataset()
+        if data_in.VR == "SQ":
+            for item in data_in.value:
+                if isinstance(item, pydicom.DataElement):
+                    source.add(item)
+                elif isinstance(item, pydicom.Dataset):
+                    for elem in item:
+                        source.add(elem)
+                else:
+                    raise TypeError(f"Unexpected SQ item type: {type(item)}")
+        else:
+            source.add(data_in)
     elif isinstance(data_in, pydicom.Dataset):
-        for elem in data_in:
-            dcm_out.add(deepcopy(elem))
-
-    # Case 3: top-level input is a single non-sequence DataElement
-    elif isinstance(data_in, pydicom.DataElement):
-        dcm_out.add(deepcopy(data_in))
-
+        source = data_in
     else:
         print(f"Unsupported input type not copied: {type(data_in)}")
-        # raise TypeError(f"Unsupported input type: {type(data_in)}")
+        return
+
+    for elem in source:
+        dcm_out.add(deepcopy(elem))
             
 
 
@@ -167,12 +259,6 @@ def update_from_sequence(dcm_out:pydicom.Dataset, data_in):
 #     return pydicom.uid.generate_uid()
 
 
-def is_enhanced_dcm(dcm:pydicom.Dataset)->bool:
-    """
-    is_enhanced_dcm():
-    Determines if dcm is an enhanced DICOM
-    """
-    return dcm.get('PixelData') and int(dcm.get('NumberOfFrames',0))>1
 
 
 def slicelocation_from_imageposition(ds:pydicom.Dataset):
@@ -224,7 +310,7 @@ def save_classic(classic_dcm:list[pydicom.Dataset], output_folder:str|Path, huma
         file_path_out = output_folder / Path(f'{output_filename}.dcm')
         # file_path_out = Path(sanitize_path(str(file_path_out)))
         if file_path_out.exists():
-            print(f"overwriting {file_path_out}")
+            print(f"file exists {file_path_out}")
         try:
             file_path_out.parent.mkdir(parents=True, exist_ok=True)
         except:
@@ -232,8 +318,6 @@ def save_classic(classic_dcm:list[pydicom.Dataset], output_folder:str|Path, huma
         dcm.save_as(str(file_path_out))
         new_file_paths.append(file_path_out)
     return new_file_paths
-
-
 
 
 _WINDOWS_RESERVED_NAMES = {
@@ -253,7 +337,7 @@ def sanitize_path_component(
     Sanitize a single path component (file or directory name) so it is safe on
     both Windows and POSIX systems by default.
 
-    - Replaces characters illegal on Windows and POSIX with `replacement`
+    - Replaces spaces and characters illegal on Windows and POSIX with `replacement`
     - Removes control characters
     - Trims trailing spaces and dots (Windows restriction)
     - Avoids Windows reserved names by appending an underscore
@@ -265,7 +349,7 @@ def sanitize_path_component(
     # Normalize unicode to a common form
     name = unicodedata.normalize("NFKC", name)
 
-    illegal_chars = set()
+    illegal_chars = {" "}
     if for_windows:
         illegal_chars.update('<>:"/\\|?*')
     if for_posix:
@@ -397,13 +481,20 @@ def main(input_arg:str|Path, recursive:bool = False):
         try:
             if 'PixelData' not in enh_dcm:
                 continue
-            classic_files = convert_dicom_enhanced_to_classic(enh_dcm)
+            classic_files = convert_enhanced_mr_to_classic_mr(enh_dcm)
+
+            series_num = enh_dcm.get('SeriesNumber', '000')
+            series_desc = enh_dcm.get('SeriesDescription', 'UNK')
             print(f'Saving {enh_file} as {len(classic_files)} classic DICOMs')
             ehn_file_output_dir = output_dir / enh_file.parent.relative_to(src_dir)
             print(f'   output directory {ehn_file_output_dir}')
             save_classic(classic_files, ehn_file_output_dir)
         except Exception as e: 
             print(f"ERROR converting and saving {enh_file}: {e}")
+            print(
+                f"ERROR converting {enh_file}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
             continue
 
 if __name__ == '__main__':
