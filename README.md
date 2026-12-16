@@ -17,6 +17,9 @@ Convert a directory of files:
 
 python enhanced_to_classic.py <path_to_directory_with_enhanced_dicom>
 
+Add `-h` (or `--human-readable`) to use human-readable output filenames.
+Use `--help` to display CLI help.
+
 
 ## Theory:
 

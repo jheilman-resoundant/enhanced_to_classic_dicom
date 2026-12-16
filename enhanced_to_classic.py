@@ -456,7 +456,7 @@ def sanitize_path(
 
     return sanitized
 
-def main(input_arg:str|Path, recursive:bool = False):
+def main(input_arg:str|Path, recursive:bool = False, human_readable:bool = False):
     if os.path.isfile(input_arg):
         print(f"Converting enhanced file to classic: {input_arg}")
         file_list = [Path(input_arg)]
@@ -483,12 +483,10 @@ def main(input_arg:str|Path, recursive:bool = False):
                 continue
             classic_files = convert_enhanced_mr_to_classic_mr(enh_dcm)
 
-            series_num = enh_dcm.get('SeriesNumber', '000')
-            series_desc = enh_dcm.get('SeriesDescription', 'UNK')
             print(f'Saving {enh_file} as {len(classic_files)} classic DICOMs')
             ehn_file_output_dir = output_dir / enh_file.parent.relative_to(src_dir)
             print(f'   output directory {ehn_file_output_dir}')
-            save_classic(classic_files, ehn_file_output_dir)
+            save_classic(classic_files, ehn_file_output_dir, human_readable=human_readable)
         except Exception as e: 
             print(f"ERROR converting and saving {enh_file}: {e}")
             print(
@@ -499,11 +497,17 @@ def main(input_arg:str|Path, recursive:bool = False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(
-        description="Convert enhanced DICOM files to classic DICOM files."
+        description="Convert enhanced DICOM files to classic DICOM files.",
+        add_help=False,
     )
     parser.add_argument("input_arg", type=Path)
     parser.add_argument("-r", "--recursive", action="store_true")
+    parser.add_argument("--help", action="help", help="Show this help message and exit.")
+    parser.add_argument(
+        "-h", "--human-readable", action="store_true",
+        help="Use human-readable output filenames.",
+    )
     args = parser.parse_args()
-    main(args.input_arg, args.recursive)
+    main(args.input_arg, args.recursive, human_readable=args.human_readable)
 
 
