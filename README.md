@@ -17,8 +17,11 @@ Convert a directory of files:
 
 python enhanced_to_classic.py <path_to_directory_with_enhanced_dicom>
 
-Add `-h` (or `--human-readable`) to use human-readable output filenames.
+Files are saved as `IM#####.dcm` using the instance number (for example, `IM00001.dcm`).
+Inputs with matching instance numbers in the same output folder share a filename.
 Use `--help` to display CLI help.
+Existing output files are skipped by default; add `--overwrite` to replace them.
+Output SOP instance UIDs are tracked across all input files in each CLI run.
 
 
 ## Theory:

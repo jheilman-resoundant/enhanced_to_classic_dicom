@@ -52,14 +52,81 @@ class InstanceNumberTests(unittest.TestCase):
         self.assertEqual([ds.InstanceNumber for ds in classic], [1, 2, 3])
         self.assertEqual(enhanced.InstanceNumber, 1)
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as output:
-            paths = save_classic(classic, output, human_readable=True)
+            paths = save_classic(classic, output)
             self.assertEqual([Path(path).name for path in paths],
-                             ['IMG00001.dcm', 'IMG00002.dcm', 'IMG00003.dcm'])
+                             [f'IM{ds.InstanceNumber:05d}.dcm' for ds in classic])
             self.assertEqual(len(list(Path(output).rglob('*.dcm'))), 3)
             for number, path in enumerate(paths, start=1):
                 saved = pydicom.dcmread(path, force=True)
                 self.assertEqual(saved.InstanceNumber, number)
                 self.assertEqual(saved.PixelData, bytes([number, 0]))
+
+    def test_uids_are_unique_across_input_files(self):
+        used_uids = set()
+        first = self.make_enhanced()
+        second = self.make_enhanced()
+        second.SOPInstanceUID = '1.2.3.5'
+        outputs = convert_dicom_enhanced_to_classic(first, used_uids=used_uids)
+        outputs += convert_dicom_enhanced_to_classic(second, used_uids=used_uids)
+        self.assertEqual(len({ds.SOPInstanceUID for ds in outputs}), 6)
+        self.assertEqual(used_uids, {ds.SOPInstanceUID for ds in outputs})
+        for ds in outputs:
+            self.assertEqual(ds.file_meta.MediaStorageSOPInstanceUID, ds.SOPInstanceUID)
+
+    def test_retained_uid_is_registered_and_later_collision_replaced(self):
+        used_uids = set()
+        ds = self.make_enhanced([None])
+        ds.NumberOfFrames = 1
+        ds.PixelData = b'\x01\x00'
+        first = convert_dicom_enhanced_to_classic(ds, used_uids=used_uids)[0]
+        self.assertEqual(first.SOPInstanceUID, ds.SOPInstanceUID)
+        self.assertIn(first.SOPInstanceUID, used_uids)
+        second = convert_dicom_enhanced_to_classic(ds, used_uids=used_uids)[0]
+        self.assertNotEqual(first.SOPInstanceUID, second.SOPInstanceUID)
+
+    def test_save_skips_existing_file_unless_overwrite_enabled(self):
+        classic = convert_dicom_enhanced_to_classic(self.make_enhanced())[:1]
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as output:
+            path = Path(output) / f'IM{classic[0].InstanceNumber:05d}.dcm'
+            path.write_bytes(b'existing content')
+            self.assertEqual(save_classic(classic, output), [])
+            self.assertEqual(path.read_bytes(), b'existing content')
+            self.assertEqual(save_classic(classic, output, overwrite=True), [path])
+            saved = pydicom.dcmread(path, force=True)
+            self.assertEqual(saved.SOPInstanceUID, classic[0].SOPInstanceUID)
+            self.assertEqual(saved.PixelData, classic[0].PixelData)
+
+    def test_failed_save_preserves_destination_and_removes_temporary_file(self):
+        classic = convert_dicom_enhanced_to_classic(self.make_enhanced())[:1]
+        def fail_after_writing(output_file):
+            output_file.write(b'partial output')
+            raise OSError('simulated write failure')
+
+        for existing in (False, True):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as output:
+                path = Path(output) / f'IM{classic[0].InstanceNumber:05d}.dcm'
+                if existing:
+                    path.write_bytes(b'original content')
+                with patch.object(classic[0], 'save_as', side_effect=fail_after_writing):
+                    with self.assertRaisesRegex(OSError, 'simulated write failure'):
+                        save_classic(classic, output, overwrite=existing)
+                if existing:
+                    self.assertEqual(path.read_bytes(), b'original content')
+                else:
+                    self.assertFalse(path.exists())
+                self.assertEqual(list(Path(output).glob('.dicom-*.tmp')), [])
+
+    def test_save_does_not_replace_file_created_during_serialization(self):
+        classic = convert_dicom_enhanced_to_classic(self.make_enhanced())[:1]
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as output:
+            path = Path(output) / f'IM{classic[0].InstanceNumber:05d}.dcm'
+            def competing_save(output_file):
+                output_file.write(b'new output')
+                path.write_bytes(b'competing output')
+            with patch.object(classic[0], 'save_as', side_effect=competing_save):
+                self.assertEqual(save_classic(classic, output), [])
+            self.assertEqual(path.read_bytes(), b'competing output')
+            self.assertEqual(list(Path(output).glob('.dicom-*.tmp')), [])
 
     def test_partial_duplicates_renumber_entire_set(self):
         classic = convert_dicom_enhanced_to_classic(self.make_enhanced([2, 2, 1]))

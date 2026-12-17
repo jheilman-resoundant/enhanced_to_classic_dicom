@@ -9,6 +9,7 @@ import os
 import sys
 import re
 import argparse
+import tempfile
 import unicodedata
 import pydicom
 from remap_mr_tags import remap_enhanced_tags_to_classic_locations
@@ -34,12 +35,12 @@ SUPPORTED_COMPRESSED_TYPES = {
         (50, 51, 57, 70, 80, 81, 90, 91, 201, 202, 203)),
 }
 
-def convert_enhanced_mr_to_classic_mr(enhanced_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
+def convert_enhanced_mr_to_classic_mr(enhanced_dcm:pydicom.Dataset, used_uids:set[str]|None=None) -> list[pydicom.Dataset]:
     if is_enhanced_or_multiframe_mr(enhanced_dcm):
-        classic_list = _enhanced_to_classic(enhanced_dcm)
-        for ds in classic_list:
-            remap_enhanced_tags_to_classic_locations(ds)
+        classic_list = _enhanced_to_classic(enhanced_dcm, used_uids=used_uids)
         return classic_list
+    if used_uids is not None and enhanced_dcm.get('SOPInstanceUID'):
+        used_uids.add(enhanced_dcm.SOPInstanceUID)
     return [enhanced_dcm] # wasn't enhanced, give it back
 
 def is_enhanced_or_multiframe_mr(dcm:pydicom.Dataset)->bool:
@@ -63,7 +64,7 @@ def is_enhanced_or_multiframe_mr(dcm:pydicom.Dataset)->bool:
     return is_enhanced_mr or is_multiframe or has_perframseq or has_sharedseq
 
 
-def _enhanced_to_classic(enh_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
+def _enhanced_to_classic(enh_dcm:pydicom.Dataset, used_uids:set[str]|None=None) -> list[pydicom.Dataset]:
     # Both paths produce frame bytes, without decoding compressed pixels.
     num_frames = int(enh_dcm.get('NumberOfFrames',0))
     if num_frames <= 0:
@@ -115,9 +116,8 @@ def _enhanced_to_classic(enh_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
 
     # Preparing Base dataset.
     # We choose to start with a copy of the enhanced dicom, remove the shared and per-frame functional groups
-    # We could alternatively start from scratch but it's likely that certain metadata 
-    # isn't repeated in the shared group and would be missed.
-    # Removing tags from dcm_base
+    # Any value in the base dataset that is not present in the per-frame or shared groups will be left intact.
+    # Removing certain tags from dcm_base
     dcm_base = pydicom.Dataset()
     try:
         dcm_base=deepcopy(enh_dcm)  
@@ -154,7 +154,17 @@ def _enhanced_to_classic(enh_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
         for frame_elem in frame_entry:
             update_from_sequence(per_frame_dataset, frame_elem)
         dcm_classic = deepcopy(dcm_base)
-        update_from_sequence(dcm_classic, per_frame_dataset, shared_dataset)
+
+        # Combine functional groups: per-frame values overwrite shared values.
+        frame_dataset = deepcopy(shared_dataset)
+        update_from_sequence(frame_dataset, per_frame_dataset)
+
+        # Remap the combined values, then overwrite the baseline.
+        remap_enhanced_tags_to_classic_locations(frame_dataset)
+        update_from_sequence(dcm_classic, frame_dataset)
+        slicelocation_from_imageposition(dcm_classic)
+
+        # add pixel data
         dcm_classic.PixelData = (
             encapsulate([image_frames[k]]) if is_compressed
             else image_frames[k]
@@ -162,8 +172,7 @@ def _enhanced_to_classic(enh_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
         dcm_classic['PixelData'].VR = pixeldata_vr
         dcm_classic['PixelData'].is_undefined_length = is_compressed
         dcm_classic.file_meta.MediaStorageSOPClassUID = dcm_classic.SOPClassUID
-        slicelocation_from_imageposition(dcm_classic)
-        #acqution_date_and_time(dcm_classic) # picked up in remap
+
         classic_datasets.append(dcm_classic)
 
     # CLASSIC FILE CONSISTENCY
@@ -175,18 +184,21 @@ def _enhanced_to_classic(enh_dcm:pydicom.Dataset) -> list[pydicom.Dataset]:
     # ensure SOPInstanceUID is unique
     uid_counts = Counter(dcm.get('SOPInstanceUID') for dcm in classic_datasets)
     replace_all_uids = len(uid_counts) != len(classic_datasets)
-    used_uids = {uid for uid in uid_counts if uid}
+    if used_uids is None:
+        used_uids = set()
+    reserved_uids = used_uids | {uid for uid in uid_counts if uid}
     for dcm in classic_datasets:
         uid = dcm.get('SOPInstanceUID')
-        if not uid or replace_all_uids:
+        if not uid or replace_all_uids or uid in used_uids:
             series_uid = dcm.get('SeriesInstanceUID')
             uid = f'{series_uid}.{dcm.InstanceNumber}' if series_uid else ''
-            if not uid or len(uid) > 60 or uid in used_uids:
+            if not uid or len(uid) > 60 or uid in reserved_uids:
                 uid = generate_uid()
-                while uid in used_uids:
+                while uid in reserved_uids:
                     uid = generate_uid()
             dcm.SOPInstanceUID = uid
-            used_uids.add(uid)
+        used_uids.add(uid)
+        reserved_uids.add(uid)
         dcm.file_meta.MediaStorageSOPInstanceUID = uid
         if dcm.get('NumberOfFrames') != 1:
             raise ValueError('Classic MR NumberOfFrames must be 1')
@@ -261,9 +273,9 @@ def update_from_sequence(dcm_out:pydicom.Dataset, data_in, shared_dataset:pydico
 
 
 
-def slicelocation_from_imageposition(ds:pydicom.Dataset):
+def slicelocation_from_imageposition(ds:pydicom.Dataset, force_update=True):
     ''' Set SliceLocation of ds if image position and orienatation are standard planar'''
-    if ds.get("SliceLocation") != None:
+    if ds.get("SliceLocation") != None and not force_update:
         return
     ipp = ds.get("ImagePositionPatient")
     iop = ds.get("ImageOrientationPatient")
@@ -274,48 +286,73 @@ def slicelocation_from_imageposition(ds:pydicom.Dataset):
         return
     if (not ipp) or (not iop):
         return
-    if   iop[2]==0 and iop[5]==0: # Rz = Cz = 0, axial
+
+    # Use N = normalize(U x V), where U=iop[:2] and V=iop[3:] to find normal to image plane
+    # Orientation is largest value; on a tie for largest, pick the first
+    ux, uy, uz, vx, vy, vz = iop
+    normal = (abs(uy * vz - uz * vy),
+              abs(uz * vx - ux * vz),
+              abs(ux * vy - uy * vx))
+    if not any(normal):
+        print("Could not determine image orientation, forcing axial")  # HACK
         ds.SliceLocation = ipp[2]
-    elif iop[1]==0 and iop[4]==0: # Ry = Cy = 0, coronal
-        ds.SliceLocation = ipp[1]
-    elif iop[0]==0 and iop[3]==0: # Rx = Cx = 0, saggital
-        ds.SliceLocation = ipp[0]
+        return
+    ds.SliceLocation = ipp[max(range(3), key=normal.__getitem__)]
     return
 
 
-def save_classic(classic_dcm:list[pydicom.Dataset], output_folder:str|Path, human_readable=False)->list[str]:
+def save_classic(classic_dcm:list[pydicom.Dataset], output_folder:str|Path, overwrite:bool=False)->list[str]:
     """
     save_classic():
     Saves a list of dicom files (ostensibly classic)
-    Returns list of save location file paths
-
-    Saves each file by its SOPInstanceUID, unless base_filename is set, in which case it saves as 
-        'f{base_filename}{InstanceNumber}.dcm'
+    Returns paths of files written. Existing files are skipped unless overwrite=True.
+    Saves as IM#####.dcm using the instance number, padded to at least five digits.
     """
     # test create output directory
     output_folder = Path(output_folder)
-    # try:
-    #     output_folder.mkdir(parents=True, exist_ok=True)
-    # except:
-    #     raise RuntimeError(f"Cannot create output folder {output_folder}")
     
     #Saving classic DICOMs
     new_file_paths=[]
     for dcm in classic_dcm:
-        output_filename = str(dcm.get('SOPInstanceUID','ERR_NO_SOP_UID'))
-        # output_subfolder = str(dcm.get('SeriesInstanceUID','ERR_NO_SERIES_UID'))
-        if human_readable:
-            output_filename = f"IMG{int(dcm.get('InstanceNumber',0)):05d}_{output_filename}"
-            # output_subfolder = f"{dcm.get('SeriesNumber','X')}_{dcm.get('SeriesDescription','NODESC')}"
+        output_filename = f"IM{int(dcm.get('InstanceNumber',0)):05d}"
         file_path_out = output_folder / Path(f'{output_filename}.dcm')
         # file_path_out = Path(sanitize_path(str(file_path_out)))
-        if file_path_out.exists():
-            print(f"file exists {file_path_out}")
         try:
             file_path_out.parent.mkdir(parents=True, exist_ok=True)
         except:
             raise RuntimeError(f"Cannot create output folder {output_folder}")
-        dcm.save_as(str(file_path_out))
+        if not overwrite and file_path_out.exists():
+            print(f"Skipping existing file {file_path_out}")
+            continue
+        temporary_path = None
+        try:
+            # Keep the temporary file on the destination filesystem so publication
+            # can be atomic. Close it before renaming on Windows.
+            with tempfile.NamedTemporaryFile(
+                mode='wb', dir=file_path_out.parent, prefix='.dicom-',
+                suffix='.tmp', delete=False,
+            ) as output_file:
+                temporary_path = Path(output_file.name)
+                action = "Overwriting" if overwrite and file_path_out.exists() else "Saving"
+                print(f"{action} {file_path_out}")
+                dcm.save_as(output_file)
+            try:
+                if overwrite:
+                    os.replace(temporary_path, file_path_out)
+                elif os.name == 'nt':
+                    # Windows rename refuses to replace an existing destination.
+                    os.rename(temporary_path, file_path_out)
+                else:
+                    # POSIX rename overwrites; linking publishes without replacement.
+                    os.link(temporary_path, file_path_out)
+            except FileExistsError:
+                if overwrite:
+                    raise
+                print(f"Skipping existing file {file_path_out}")
+                continue
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
         new_file_paths.append(file_path_out)
     return new_file_paths
 
@@ -411,6 +448,7 @@ def sanitize_path(
     - Rebuilds the path using the current platform's os.sep.
         (Windows accepts both '\\' and '/'; Linux/macOS use '/'.)
     """
+    path = os.fspath(path)
     if not path:
         return sanitize_path_component(
             "",
@@ -450,13 +488,16 @@ def sanitize_path(
     if drive:
         sanitized = drive + sep + sanitized
 
-    # Preserve leading slash if original path was absolute (POSIX style or UNC-like)
-    if not drive and (path.startswith("/") or path.startswith("\\")):
-        sanitized = sep + sanitized
+    # Preserve UNC prefixes separately from a single absolute-path separator.
+    if not drive:
+        if path.startswith(("\\\\", "//")):
+            sanitized = sep * 2 + sanitized
+        elif path.startswith(("/", "\\")):
+            sanitized = sep + sanitized
 
     return sanitized
 
-def main(input_arg:str|Path, recursive:bool = False, human_readable:bool = False):
+def main(input_arg:str|Path, recursive:bool = False, overwrite:bool = False):
     if os.path.isfile(input_arg):
         print(f"Converting enhanced file to classic: {input_arg}")
         file_list = [Path(input_arg)]
@@ -473,6 +514,7 @@ def main(input_arg:str|Path, recursive:bool = False, human_readable:bool = False
     print(f"Outputs will be saved to {output_dir}")
     print(f"Attempting to convert {len(file_list)} files...")
     output_dir.mkdir(exist_ok=True)
+    used_uids = set()
     for enh_file in file_list:
         try:
             enh_dcm = pydicom.dcmread(enh_file)
@@ -481,16 +523,16 @@ def main(input_arg:str|Path, recursive:bool = False, human_readable:bool = False
         try:
             if 'PixelData' not in enh_dcm:
                 continue
-            classic_files = convert_enhanced_mr_to_classic_mr(enh_dcm)
+            classic_files = convert_enhanced_mr_to_classic_mr(enh_dcm, used_uids=used_uids)
 
             print(f'Saving {enh_file} as {len(classic_files)} classic DICOMs')
             ehn_file_output_dir = output_dir / enh_file.parent.relative_to(src_dir)
             print(f'   output directory {ehn_file_output_dir}')
-            save_classic(classic_files, ehn_file_output_dir, human_readable=human_readable)
+            save_classic(classic_files, ehn_file_output_dir, overwrite=overwrite)
         except Exception as e: 
             print(f"ERROR converting and saving {enh_file}: {e}")
             print(
-                f"ERROR converting {enh_file}: {type(exc).__name__}: {exc}",
+                f"ERROR converting {enh_file}: {type(e).__name__}: {e}",
                 file=sys.stderr,
             )
             continue
@@ -501,13 +543,14 @@ if __name__ == '__main__':
         add_help=False,
     )
     parser.add_argument("input_arg", type=Path)
-    parser.add_argument("-r", "--recursive", action="store_true")
     parser.add_argument("--help", action="help", help="Show this help message and exit.")
     parser.add_argument(
-        "-h", "--human-readable", action="store_true",
-        help="Use human-readable output filenames.",
-    )
+        "-r", "--recursive", action="store_true",
+        help="Recurse into sub-directories for dicom files.")
+    parser.add_argument(
+        "-o", "--overwrite", action="store_true", 
+        help="Overwrite existing output files (default: skip).")
     args = parser.parse_args()
-    main(args.input_arg, args.recursive, human_readable=args.human_readable)
+    main(args.input_arg, args.recursive, overwrite=args.overwrite)
 
 
